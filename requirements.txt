@@ -1,0 +1,7 @@
+transformers
+accelerate
+bitsandbytes
+peft
+evaluate
+rouge_score
+nltk

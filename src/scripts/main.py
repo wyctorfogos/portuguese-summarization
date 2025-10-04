@@ -1,295 +1,281 @@
 #!/usr/bin/env python3
 # coding: utf-8
 """
-Script de fine-tuning QLoRA + LoRA para Gemma-270M (adaptado para hardware limitado).
-Modificações principais:
- - detecção dinâmica de bf16/float16
- - BitsAndBytesConfig com 4-bit (nf4)
- - prepare_model_for_kbit_training antes do get_peft_model
- - gradient_checkpointing, use_cache=False
- - offload_folder / device_map="auto"
- - LoRA com r reduzido por padrão
- - tratamento de OOM com limpeza de cache e debug
- - DataCollator for causal LM (padding dinâmico)
+Treinamento QLoRA + LoRA (Qwen2.5-1.5B-Instruct)
+Otimizado para GPUs com 12GB VRAM.
+Adições:
+ - Logging detalhado (loss, tempo, métricas)
+ - Salvamento incremental de checkpoints
+ - Limpeza de cache entre epochs
+ - Exportação de métricas para CSV
+ - Uso de apply_chat_template (nativo Qwen)
+ - Máscara de prompt (-100)
 """
 
-import os
-import gc
-import sys
-import traceback
+import os, gc, sys, time, traceback
 import torch
 import numpy as np
-
-# Config CUDA / ambiente (ajuste conforme necessário)
-os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
-os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
-# Se quiser que a GPU seja selecionada, mantenha; se quiser todas, comente.
-os.environ["CUDA_VISIBLE_DEVICES"] = "0"
-
+import pandas as pd
 from datasets import load_dataset
+from dataclasses import dataclass
+from typing import Dict, List, Optional
 from transformers import (
-    AutoTokenizer,
-    AutoModelForCausalLM,
-    TrainingArguments,
-    Trainer,
-    DataCollatorForLanguageModeling,
+    AutoTokenizer, AutoModelForCausalLM,
+    TrainingArguments, Trainer, BitsAndBytesConfig
 )
-from transformers import BitsAndBytesConfig
 from peft import LoraConfig, get_peft_model, prepare_model_for_kbit_training
 import evaluate
 
 # ---------------------------
-# --- CONFIGURAÇÕES GLOBAIS ---
+# CONFIGURAÇÕES
 # ---------------------------
-DATASET_PATH = "/home/wytcor/PROJECTs/portuguese-summarization/data/recogna-nlp/recognasumm"
-# Confirme o caminho para o Gemma local
-MODEL_NAME = "data/llm-models/google/gemma-3-270m-it"
-MAX_SEQ_LENGTH = 512  # Sugestão: reduzir para 384/256 se VRAM for muito limitada
+DATASET_PATH = "./data/recogna-nlp/recognasumm"
+MODEL_NAME = "Qwen/Qwen2.5-1.5B-Instruct"  # pode trocar por "Qwen/Qwen3-0.6B"
+MAX_SEQ_LENGTH = 512
+LOG_DIR = "./logs"
+os.makedirs(LOG_DIR, exist_ok=True)
+
+# CUDA
+os.environ["PYTORCH_CUDA_ALLOC_CONF"] = "expandable_segments:True"
+os.environ["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+os.environ["CUDA_VISIBLE_DEVICES"] = "0"
 
 # ---------------------------
-# --- UTILITÁRIOS / DTYPE ---
+# UTILITÁRIOS
 # ---------------------------
 def get_compute_dtype():
-    """Detecta se bf16 é suportado; caso contrário retorna float16."""
-    if torch.cuda.is_available():
-        try:
-            # is_bf16_supported funciona em versões recentes do torch/cuda
-            if torch.cuda.is_bf16_supported():
-                return torch.bfloat16
-        except Exception:
-            pass
+    if torch.cuda.is_available() and torch.cuda.is_bf16_supported():
+        return torch.bfloat16
     return torch.float16
 
-def print_memory_status():
-    try:
-        if torch.cuda.is_available():
-            print(torch.cuda.memory_summary())
-        else:
-            print("CUDA não disponível")
-    except Exception as e:
-        print("Erro ao obter memory_summary:", e)
+def clean_memory():
+    gc.collect()
+    torch.cuda.empty_cache()
 
 # ---------------------------
-# --- 1. CARREGAMENTO DATASET ---
+# DATASET
 # ---------------------------
-def load_dataset_local(folder_path: str):
-    """Carrega dataset local no formato jsonl (train/validation/test)."""
-    print(f"Carregando datasets locais de: {folder_path}")
-    try:
-        data_files = {
-            "train": os.path.join(folder_path, "train.jsonl"),
-            "validation": os.path.join(folder_path, "validation.jsonl"),
-            "test": os.path.join(folder_path, "test.jsonl")
-        }
-        raw_datasets = load_dataset("json", data_files=data_files)
-        return raw_datasets["train"], raw_datasets["validation"], raw_datasets["test"]
-    except Exception as e:
-        raise ValueError(f"Erro ao carregar o dataset local: {e}")
+def load_dataset_local(path):
+    data_files = {
+        "train": os.path.join(path, "train.jsonl"),
+        "validation": os.path.join(path, "validation.jsonl"),
+    }
+    raw = load_dataset("json", data_files=data_files)
+    return raw["train"], raw["validation"]
 
-# ---------------------------
-# --- 2. PREPROCESSAMENTO ---
-# ---------------------------
 def preprocess_dataset(dataset, tokenizer):
     """
-    Formata os pares (Noticia, Sumario) no template do Gemma e tokeniza.
-    Mantém padding dinâmico (DataCollator trata o padding).
+    Usa o template nativo do Qwen e cria labels com -100 no prompt.
     """
-    def format_for_instruction_tuning(examples):
-        template = (
-            "<start_of_turn>user\n"
-            "Resuma o seguinte artigo: {text}\n"
-            "<end_of_turn>\n<start_of_turn>model\n"
-            "{summary}<end_of_turn>"
-        )
+    tokenizer.padding_side = "right"
 
-        # ATENÇÃO: nomes das colunas devem corresponder ao seu jsonl
-        texts = examples["Noticia"]
-        summaries = examples["Sumario"]
-        full_prompt = [
-            template.format(text=t, summary=s) for t, s in zip(texts, summaries)
-        ]
+    def build_batch(examples):
+        input_ids_list, attn_list, labels_list = [], [], []
 
-        tokenized = tokenizer(
-            full_prompt,
-            truncation=True,
-            max_length=MAX_SEQ_LENGTH,
-            padding=False,  # Deixe o DataCollator cuidar do padding
-        )
-        # Para causal LM, labels = input_ids (o DataCollatorForLanguageModeling irá gerar labels adequados)
-        return tokenized
+        for text, summary in zip(examples["Noticia"], examples["Sumario"]):
+            chat = [
+                {"role": "user", "content": f"Resuma o seguinte artigo:\n{text.strip()}"},
+                {"role": "assistant", "content": summary.strip()},
+            ]
 
-    # Remover colunas antigas (opcional) e aplicar map
-    return dataset.map(format_for_instruction_tuning, batched=True, remove_columns=list(dataset.features))
+            prompt_ids = tokenizer.apply_chat_template(
+                chat[:-1],
+                tokenize=True,
+                add_generation_prompt=True
+            )
+            full_ids = tokenizer.apply_chat_template(chat, tokenize=True)
+
+            input_ids = full_ids
+            attn_mask = [1] * len(input_ids)
+            labels = [-100] * len(prompt_ids) + input_ids[len(prompt_ids):]
+
+            if len(input_ids) > MAX_SEQ_LENGTH:
+                input_ids = input_ids[:MAX_SEQ_LENGTH]
+                attn_mask = attn_mask[:MAX_SEQ_LENGTH]
+                labels = labels[:MAX_SEQ_LENGTH]
+
+            input_ids_list.append(input_ids)
+            attn_list.append(attn_mask)
+            labels_list.append(labels)
+
+        return {
+            "input_ids": input_ids_list,
+            "attention_mask": attn_list,
+            "labels": labels_list
+        }
+
+    return dataset.map(build_batch, batched=True, remove_columns=list(dataset.features))
 
 # ---------------------------
-# --- 3. CARREGAMENTO DO MODELO QLoRA ---
+# COLLATORS
 # ---------------------------
-def load_llm_model(llm_model_name: str):
-    """Carrega o modelo com quantização 4-bit e aplica preparação para k-bit training + LoRA."""
-    compute_dtype = get_compute_dtype()
-    print("Compute dtype detectado:", compute_dtype)
+@dataclass
+class SimpleCausalCollator:
+    tokenizer: any
+    pad_to_multiple_of: Optional[int] = 8
 
-    # Para compatibilidade, definimos bnb compute dtype como float16 na maioria dos casos.
-    bnb_compute_dtype = torch.float16
+    def __call__(self, features: List[Dict]):
+        batch = {}
+        for key in ["input_ids", "attention_mask", "labels"]:
+            tensors = [torch.tensor(f[key], dtype=torch.long) for f in features]
+            padded = torch.nn.utils.rnn.pad_sequence(
+                tensors,
+                batch_first=True,
+                padding_value=(self.tokenizer.pad_token_id if key != "labels" else -100),
+            )
+            if self.pad_to_multiple_of:
+                pad_len = (-padded.shape[1]) % self.pad_to_multiple_of
+                if pad_len:
+                    pad_val = self.tokenizer.pad_token_id if key != "labels" else -100
+                    extra = torch.full((padded.shape[0], pad_len), pad_val, dtype=torch.long)
+                    padded = torch.cat([padded, extra], dim=1)
+            batch[key] = padded
+        return batch
 
-    nf4_config = BitsAndBytesConfig(
+# ---------------------------
+# MODELO
+# ---------------------------
+def load_llm_model(model_name):
+    dtype = get_compute_dtype()
+    print("🧠 Compute dtype:", dtype)
+
+    quant_cfg = BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_quant_type="nf4",
         bnb_4bit_use_double_quant=True,
-        bnb_4bit_compute_dtype=bnb_compute_dtype,
+        bnb_4bit_compute_dtype=torch.float16,
     )
 
-    print(f"\nCarregando tokenizer do {llm_model_name} ...")
-    tokenizer = AutoTokenizer.from_pretrained(llm_model_name, use_fast=True)
+    tokenizer = AutoTokenizer.from_pretrained(model_name, use_fast=True)
     if tokenizer.pad_token is None:
         tokenizer.pad_token = tokenizer.eos_token
 
-    print(f"\nCarregando modelo {llm_model_name} (4-bit)... Isso pode demorar")
-    # device_map="auto" e offload_folder ajudam quando VRAM é limitada
+    print(f"\n🔹 Carregando modelo {model_name} em 4-bit...")
     model = AutoModelForCausalLM.from_pretrained(
-        llm_model_name,
-        quantization_config=nf4_config,
+        model_name,
+        quantization_config=quant_cfg,
         device_map="auto",
         offload_folder="offload",
-        torch_dtype=compute_dtype,
-        trust_remote_code=True  # permitir carregar código customizado do checkpoint
+        torch_dtype=dtype,
+        trust_remote_code=True
     )
 
-
-    # Preparar o modelo para k-bit training (muito importante antes do PEFT LoRA)
     model = prepare_model_for_kbit_training(model)
-
-    # Economia de memória e estabilidade de treino
     model.gradient_checkpointing_enable()
     model.config.use_cache = False
 
-    # Config LoRA com r reduzido (menor footprint). Ajuste r/alpha conforme seu hardware.
-    peft_config = LoraConfig(
-        r=8,  # menor que 16 para reduzir footprint
-        lora_alpha=16,
-        target_modules=["q_proj", "o_proj", "v_proj", "k_proj", "gate_proj", "up_proj", "down_proj"],
-        lora_dropout=0.1,
-        bias="none",
-        task_type="CAUSAL_LM"
+    lora_cfg = LoraConfig(
+        r=8, lora_alpha=16, lora_dropout=0.1,
+        target_modules=[
+            "q_proj", "k_proj", "v_proj", "o_proj",
+            "up_proj", "down_proj", "gate_proj"
+        ],
+        bias="none", task_type="CAUSAL_LM"
     )
-
-    model = get_peft_model(model, peft_config)
-
-    print("\nParâmetros treináveis (LoRA):")
+    model = get_peft_model(model, lora_cfg)
     model.print_trainable_parameters()
 
     return model, tokenizer
 
 # ---------------------------
-# --- 4. TREINAMENTO E MÉTRICAS ---
+# TRAINER CUSTOM
 # ---------------------------
-def trainning_llm_model(model, tokenizer, tokenized_train_ds, tokenized_eval_ds):
-    """Configura e executa o Treinamento usando o Hugging Face Trainer."""
-    print("\nIniciando Treinamento QLoRA...")
+class LoggingTrainer(Trainer):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.log_path = os.path.join(LOG_DIR, f"training_metrics_{int(time.time())}.csv")
+        self.log_data = []
 
+    def log(self, logs):
+        super().log(logs)
+        logs["step"] = self.state.global_step
+        logs["epoch"] = self.state.epoch
+        self.log_data.append(logs)
+        pd.DataFrame(self.log_data).to_csv(self.log_path, index=False)
+
+    def training_step(self, model, inputs, num_items_in_batch=None):
+        clean_memory()
+        return super().training_step(model, inputs, num_items_in_batch)
+
+# ---------------------------
+# TREINAMENTO
+# ---------------------------
+def train_model(model, tokenizer, train_ds, val_ds):
     rouge = evaluate.load("rouge")
 
     def compute_metrics(eval_pred):
-        predictions, labels = eval_pred
-        # labels podem ser -100 para tokens que não devem ser considerados
+        preds, labels = eval_pred
         labels = np.where(labels != -100, labels, tokenizer.pad_token_id)
-        decoded_preds = tokenizer.batch_decode(predictions, skip_special_tokens=True)
-        decoded_labels = tokenizer.batch_decode(labels, skip_special_tokens=True)
-        result = rouge.compute(predictions=decoded_preds, references=decoded_labels, use_stemmer=True)
-        return {k: round(v * 100, 4) for k, v in result.items()}
+        preds = tokenizer.batch_decode(preds, skip_special_tokens=True)
+        labels = tokenizer.batch_decode(labels, skip_special_tokens=True)
+        res = rouge.compute(predictions=preds, references=labels)
+        return {k: round(v * 100, 4) for k, v in res.items()}
 
-    # Ajuste de argumentos de treino para hardware limitado
-    training_args = TrainingArguments(
+    args = TrainingArguments(
         output_dir=f"./{os.path.basename(MODEL_NAME)}_summ_lora_results",
-        num_train_epochs=3,
-        per_device_train_batch_size=1,      # manter 1 para VRAM pequena
-        gradient_accumulation_steps=16,     # aumenta para simular batch maior sem usar memória
-        learning_rate=2e-4,
+        num_train_epochs=5,
+        per_device_train_batch_size=8,
+        per_device_eval_batch_size=2,
+        gradient_accumulation_steps=2,
+        learning_rate=1e-4,
+        warmup_steps=100,
+        weight_decay=0.01,
         logging_steps=25,
-        evaluation_strategy="steps",
-        eval_steps=200,   # avaliar menos frequentemente para reduzir overhead
+        eval_strategy="steps",
+        eval_steps=200,
         save_strategy="steps",
         save_steps=200,
+        save_total_limit=5,
         load_best_model_at_end=True,
         metric_for_best_model="eval_loss",
         fp16=(get_compute_dtype()==torch.float16),
         bf16=(get_compute_dtype()==torch.bfloat16),
         report_to="none",
         push_to_hub=False,
-        optim="paged_adamw_32bit"  # útil quando offloading; se não disponível, use "adamw_torch"
+        optim="paged_adamw_32bit",
     )
 
-    # DataCollator para causal LM com padding dinâmico
-    data_collator = DataCollatorForLanguageModeling(tokenizer=tokenizer, mlm=False)
-
-    trainer = Trainer(
+    collator = SimpleCausalCollator(tokenizer=tokenizer)
+    trainer = LoggingTrainer(
         model=model,
-        args=training_args,
-        train_dataset=tokenized_train_ds,
-        eval_dataset=tokenized_eval_ds,
+        args=args,
+        train_dataset=train_ds,
+        eval_dataset=val_ds,
         tokenizer=tokenizer,
+        data_collator=collator,
         compute_metrics=compute_metrics,
-        data_collator=data_collator,
     )
 
-    try:
-        trainer.train()
-    except Exception as e:
-        # Tratamento específico para OOM e diagnóstico
-        print("\n--- ERRO DURANTE O TREINO ---")
-        traceback.print_exc()
-        if "out of memory" in str(e).lower() or isinstance(e, RuntimeError):
-            print("Detectado possível OOM. Limpando caches e coletando garbage...")
-            try:
-                torch.cuda.empty_cache()
-            except Exception:
-                pass
-            gc.collect()
-            print_memory_status()
-        raise
+    print("\n🚀 Iniciando treino...\n")
+    trainer.train()
+    print("\n✅ Treino finalizado!")
 
-    # Salvar adaptadores LoRA e tokenizer (evitar salvar modelo inteiro se quiser reduzir espaço)
-    # O método save_pretrained em modelos PEFT salva os pesos LoRA
-    save_dir = "./gemma_270m_summ_lora_final"
-    print(f"Salvando adaptadores e tokenizer em: {save_dir}")
+    save_dir = f"./{os.path.basename(MODEL_NAME)}_summ_lora_final"
     model.save_pretrained(save_dir)
     tokenizer.save_pretrained(save_dir)
-
-    print("\nTreinamento concluído. O adaptador LoRA foi salvo em:", save_dir)
+    print(f"💾 Modelo salvo em: {save_dir}")
 
 # ---------------------------
-# --- 5. EXECUÇÃO PRINCIPAL ---
+# MAIN
 # ---------------------------
 if __name__ == "__main__":
     try:
-        train_ds, eval_ds, test_ds = load_dataset_local(DATASET_PATH)
+        train_ds, val_ds = load_dataset_local(DATASET_PATH)
+        TRAIN_FRAC = 0.0125
+        train_ds = train_ds.select(range(max(1, int(len(train_ds) * TRAIN_FRAC))))
+        val_ds = val_ds.select(range(max(1, int(len(val_ds) * TRAIN_FRAC))))
 
-        # Redução do dataset para prototipagem rápida (ajuste conforme necessidade)
-        TRAIN_FRACTION = 0.0125
-        train_size = max(1, int(len(train_ds) * TRAIN_FRACTION))
-        eval_size = max(1, int(len(eval_ds) * TRAIN_FRACTION))
+        print(f"📊 Dataset reduzido: Treino={len(train_ds)} | Validação={len(val_ds)}")
 
-        train_ds = train_ds.select(range(train_size))
-        eval_ds = eval_ds.select(range(eval_size))
+        model, tokenizer = load_llm_model(MODEL_NAME)
+        print("\n🔄 Tokenizando datasets...")
+        train_tok = preprocess_dataset(train_ds, tokenizer)
+        val_tok = preprocess_dataset(val_ds, tokenizer)
 
-        print(f"Datasets reduzidos: Treino={len(train_ds)}, Validação={len(eval_ds)}")
-
-        llm_model, llm_tokenizer = load_llm_model(MODEL_NAME)
-
-        print("\nIniciando pré-processamento (tokenização para Gemma)...")
-        tokenized_train_ds = preprocess_dataset(train_ds, llm_tokenizer)
-        tokenized_eval_ds = preprocess_dataset(eval_ds, llm_tokenizer)
-        print("Pré-processamento concluído.")
-
-        # Execução do treino
-        trainning_llm_model(llm_model, llm_tokenizer, tokenized_train_ds, tokenized_eval_ds)
+        train_model(model, tokenizer, train_tok, val_tok)
 
     except Exception as e:
-        print(f"\n--- ERRO CRÍTICO ---")
+        print("\n--- ERRO CRÍTICO ---")
         traceback.print_exc()
         print(f"Ocorreu um erro: {e}")
-        print("Sugestões rápidas:")
-        print("- Verifique se sua GPU suporta bf16. Caso negativo, o script tentará usar float16.")
-        print("- Diminua MAX_SEQ_LENGTH (e.g., 256) e aumente gradient_accumulation_steps.")
-        print("- Aumente offload_folder / use device_map='auto' se houver muita memória requerida.")
         sys.exit(1)
